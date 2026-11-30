@@ -48,6 +48,9 @@ enum RequestsTab {
 struct UiState {
     #[serde(default, rename = "responseHeight")]
     response_height: Option<f32>,
+    /// 上次退出时打开的工作区路径（按打开顺序），重启后全部恢复
+    #[serde(default)]
+    open_workspaces: Vec<String>,
 }
 
 /// 一个已打开文件的标签；切换标签时用它保存 / 恢复编辑器状态
@@ -189,17 +192,29 @@ impl HttpDeckApp {
             file_dialog: None,
             dialog_focus_pending: false,
         };
-        let initial_root = std::env::args()
+        // 启动时恢复上次打开的全部工作区（同名目录也能各自保留）；
+        // 命令行显式传入目录时只打开该目录
+        let explicit = std::env::args()
             .skip(1)
             .map(PathBuf::from)
-            .find(|path| path.is_dir())
-            .or_else(|| {
-                recent::list()
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .find(|path| path.is_dir())
-            });
-        if let Some(root) = initial_root {
+            .find(|path| path.is_dir());
+        let roots = match explicit {
+            Some(dir) => vec![dir],
+            None => {
+                let restored = existing_roots(&app.ui_state.open_workspaces);
+                if restored.is_empty() {
+                    recent::list()
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .find(|path| path.is_dir())
+                        .into_iter()
+                        .collect()
+                } else {
+                    restored
+                }
+            }
+        };
+        for root in roots {
             app.load_workspace(root);
         }
         app
@@ -229,6 +244,7 @@ impl HttpDeckApp {
         });
         self.error = None;
         self.status = "工作区已加载".to_owned();
+        self.persist_open_workspaces();
         self.sync_panels();
     }
 
@@ -236,7 +252,19 @@ impl HttpDeckApp {
     fn close_workspace(&mut self, root: &Path) {
         self.workspaces.retain(|ws| ws.root != root);
         self.status = format!("已关闭工作区 {}", root.display());
+        self.persist_open_workspaces();
         self.sync_panels();
+    }
+
+    /// 记录当前已打开的工作区，重启后全部恢复
+    fn persist_open_workspaces(&mut self) {
+        self.ui_state.open_workspaces = self
+            .workspaces
+            .iter()
+            .map(|ws| ws.root.to_string_lossy().to_string())
+            .collect();
+        #[cfg(not(test))]
+        save_ui_state_to(&ui_state_path(), &self.ui_state);
     }
 
     fn workspace_index_for(&self, path: &Path) -> Option<usize> {
@@ -2487,16 +2515,37 @@ impl eframe::App for HttpDeckApp {
 
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
         self.ui_state.response_height = Some(self.response_height);
+        self.ui_state.open_workspaces = self
+            .workspaces
+            .iter()
+            .map(|ws| ws.root.to_string_lossy().to_string())
+            .collect();
         save_ui_state_to(&ui_state_path(), &self.ui_state);
     }
 }
 
+/// 恢复列表：过滤已不存在的目录并去重，保持原来的顺序
+fn existing_roots(paths: &[String]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let root = PathBuf::from(path);
+        if root.is_dir() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
 /// 界面状态文件位置：Windows 用 %APPDATA%，其余平台用 $HOME
 fn ui_state_path() -> PathBuf {
-    // 测试不读写真实用户配置，避免污染
+    // 测试不读写真实用户配置，避免污染；每个测试线程独立文件，
+    // 否则一个测试保存的工作区列表会被并行运行的其它测试当成「上次打开」恢复
     #[cfg(test)]
     {
-        return std::env::temp_dir().join("httpdeck-ui-test-state.json");
+        return std::env::temp_dir().join(format!(
+            "httpdeck-ui-test-state-{:?}.json",
+            std::thread::current().id()
+        ));
     }
     #[cfg(not(test))]
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -3487,12 +3536,88 @@ mod tests {
             std::env::temp_dir().join(format!("httpdeck-ui-state-{}.json", std::process::id()));
         let state = UiState {
             response_height: Some(420.0),
+            ..Default::default()
         };
         save_ui_state_to(&path, &state);
         assert_eq!(load_ui_state_from(&path).response_height, Some(420.0));
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(load_ui_state_from(&path).response_height, None);
+    }
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("httpdeck-egui-{tag}-{}-{stamp}", std::process::id()))
+    }
+
+    /// 恢复列表只保留仍然存在的目录并去重
+    #[test]
+    fn existing_roots_filters_missing_and_duplicates() {
+        let base = unique_dir("restore");
+        let dir = base.join("api");
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = vec![
+            dir.to_string_lossy().to_string(),
+            base.join("missing").to_string_lossy().to_string(),
+            dir.to_string_lossy().to_string(),
+        ];
+        assert_eq!(existing_roots(&saved), vec![dir]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// 重启后应恢复上次打开的全部工作区，同名目录也各自保留
+    #[test]
+    fn restores_all_open_workspaces_after_restart() {
+        let base = unique_dir("restore-all");
+        let root_a = base.join("one").join("api");
+        let root_b = base.join("two").join("api");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        let state = UiState {
+            open_workspaces: vec![
+                root_a.to_string_lossy().to_string(),
+                root_b.to_string_lossy().to_string(),
+            ],
+            ..Default::default()
+        };
+        save_ui_state_to(&ui_state_path(), &state);
+
+        let app = HttpDeckApp::new();
+        assert_eq!(app.workspaces.len(), 2, "两个同名工作区都应恢复");
+        assert_eq!(app.workspaces[0].root, root_a);
+        assert_eq!(app.workspaces[1].root, root_b);
+
+        let _ = std::fs::remove_file(ui_state_path());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 关闭工作区后应从恢复列表中移除
+    #[test]
+    fn closing_workspace_updates_restore_list() {
+        let base = unique_dir("restore-close");
+        let root_a = base.join("one").join("api");
+        let root_b = base.join("two").join("api");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        let mut app = HttpDeckApp::new();
+        app.workspaces.clear();
+        app.load_workspace(root_a.clone());
+        app.load_workspace(root_b.clone());
+        assert_eq!(app.ui_state.open_workspaces.len(), 2);
+
+        app.close_workspace(&root_a);
+        assert_eq!(
+            app.ui_state.open_workspaces,
+            vec![root_b.to_string_lossy().to_string()]
+        );
+
+        let _ = std::fs::remove_file(ui_state_path());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 响应面板首次布局应使用上次保存的高度
