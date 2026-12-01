@@ -13,11 +13,17 @@ fn main() -> eframe::Result<()> {
         let _ = std::fs::write(log, format!("{info}\n"));
     }));
 
-    // 已有实例在运行：唤醒它的窗口后直接退出，避免双击多次产生多个进程
-    if single_instance::wake_existing() {
+    // 已有实例在运行：唤醒它的窗口后直接退出，避免双击多次产生多个进程；
+    // 需要多开时加 `--new` 跳过单实例检查
+    let multi = single_instance::force_new();
+    if !multi && single_instance::wake_existing() {
         return Ok(());
     }
-    let listener = single_instance::listen();
+    let listener = if multi {
+        None
+    } else {
+        single_instance::listen()
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])

@@ -18,6 +18,15 @@ pub fn wake_existing() -> bool {
     wake(PORT)
 }
 
+/// 命令行参数带 `--new`：强制再开一个独立实例，不参与单实例检查
+pub fn force_new() -> bool {
+    has_new_flag(std::env::args().skip(1))
+}
+
+fn has_new_flag(args: impl Iterator<Item = String>) -> bool {
+    args.into_iter().any(|arg| arg == "--new")
+}
+
 /// 作为首个实例监听后续启动请求；端口被其它程序占用时返回 None
 pub fn listen() -> Option<TcpListener> {
     TcpListener::bind(("127.0.0.1", PORT)).ok()
@@ -98,5 +107,16 @@ mod tests {
         });
         assert!(!wake(port));
         server.join().unwrap();
+    }
+
+    /// 只有精确的 `--new` 才强制多开
+    #[test]
+    fn new_flag_is_detected() {
+        assert!(has_new_flag(["--new".to_string()].into_iter()));
+        assert!(has_new_flag(
+            ["D:/work/api".to_string(), "--new".to_string()].into_iter()
+        ));
+        assert!(!has_new_flag(["--news".to_string()].into_iter()));
+        assert!(!has_new_flag(Vec::<String>::new().into_iter()));
     }
 }
