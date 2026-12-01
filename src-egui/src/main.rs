@@ -2,6 +2,7 @@
 
 mod app;
 mod response;
+mod single_instance;
 mod tray;
 mod tree;
 
@@ -11,6 +12,12 @@ fn main() -> eframe::Result<()> {
         let log = std::env::temp_dir().join("httpdeck-egui-panic.log");
         let _ = std::fs::write(log, format!("{info}\n"));
     }));
+
+    // 已有实例在运行：唤醒它的窗口后直接退出，避免双击多次产生多个进程
+    if single_instance::wake_existing() {
+        return Ok(());
+    }
+    let listener = single_instance::listen();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 820.0])
@@ -31,8 +38,11 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "HttpDeck",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
+            if let Some(listener) = listener {
+                single_instance::serve(listener, &cc.egui_ctx);
+            }
             // 托盘需在主线程、event loop 启动后创建；失败时退化为普通窗口
             if let Err(err) = tray::init(&cc.egui_ctx) {
                 eprintln!("系统托盘初始化失败：{err}");

@@ -96,7 +96,7 @@ pub fn init(ctx: &egui::Context) -> Result<(), String> {
 }
 
 /// 恢复主窗口（隐藏 / 最小化都能还原）
-fn show_main_window(ctx: &egui::Context) {
+pub(crate) fn show_main_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
