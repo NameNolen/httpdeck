@@ -51,6 +51,16 @@ struct UiState {
     /// 上次退出时打开的工作区路径（按打开顺序），重启后全部恢复
     #[serde(default)]
     open_workspaces: Vec<String>,
+    /// 左侧目录面板是否显示、宽度
+    #[serde(default)]
+    show_tree: Option<bool>,
+    #[serde(default)]
+    tree_width: Option<f32>,
+    /// 右侧请求面板是否显示、宽度
+    #[serde(default)]
+    show_requests: Option<bool>,
+    #[serde(default)]
+    requests_width: Option<f32>,
 }
 
 /// 一个已打开文件的标签；切换标签时用它保存 / 恢复编辑器状态
@@ -100,6 +110,12 @@ pub struct HttpDeckApp {
     settings_key: String,
     ui_state: UiState,
     response_height: f32,
+    /// 左侧目录面板显隐与宽度（记住上次拖拽结果，避免重启后被撑回默认值）
+    show_tree: bool,
+    tree_width: f32,
+    /// 右侧请求面板显隐与宽度
+    show_requests: bool,
+    requests_width: f32,
     ui_state_dirty: bool,
     open_file: Option<PathBuf>,
     editor_text: String,
@@ -145,6 +161,13 @@ impl HttpDeckApp {
             .response_height
             .unwrap_or(300.0)
             .clamp(120.0, 1400.0);
+        let show_tree = ui_state.show_tree.unwrap_or(true);
+        let tree_width = ui_state.tree_width.unwrap_or(250.0).clamp(120.0, 900.0);
+        let show_requests = ui_state.show_requests.unwrap_or(true);
+        let requests_width = ui_state
+            .requests_width
+            .unwrap_or(240.0)
+            .clamp(120.0, 900.0);
         let mut app = Self {
             state: Arc::new(httpdeck_lib::AppState::default()),
             runtime,
@@ -167,6 +190,10 @@ impl HttpDeckApp {
             settings_key: String::new(),
             ui_state,
             response_height,
+            show_tree,
+            tree_width,
+            show_requests,
+            requests_width,
             ui_state_dirty: false,
             open_file: None,
             editor_text: String::new(),
@@ -1211,6 +1238,20 @@ impl HttpDeckApp {
                             self.load_workspace(dir);
                         }
                     }
+                    if ui
+                        .toggle_value(&mut self.show_tree, "目录")
+                        .on_hover_text("显示 / 隐藏左侧目录面板")
+                        .changed()
+                    {
+                        self.persist_ui_state();
+                    }
+                    if ui
+                        .toggle_value(&mut self.show_requests, "请求")
+                        .on_hover_text("显示 / 隐藏右侧请求面板")
+                        .changed()
+                    {
+                        self.persist_ui_state();
+                    }
                     let active_workspace = self.active_workspace_index();
                     if let Some(index) = active_workspace {
                         ui.weak(self.workspaces[index].root.display().to_string());
@@ -1310,7 +1351,7 @@ impl HttpDeckApp {
     fn tree_panel(&mut self, root: &mut egui::Ui) -> egui::Rect {
         egui::Panel::left("tree")
             .resizable(true)
-            .default_size(250.0)
+            .default_size(self.tree_width)
             .show(root, |ui| {
                 ui.take_available_space();
                 ui.horizontal(|ui| {
@@ -1406,7 +1447,7 @@ impl HttpDeckApp {
     fn requests_panel(&mut self, root: &mut egui::Ui) -> egui::Rect {
         egui::Panel::right("requests")
             .resizable(true)
-            .default_size(240.0)
+            .default_size(self.requests_width)
             .show(root, |ui| {
                 ui.take_available_space();
                 ui.horizontal(|ui| {
@@ -1602,7 +1643,7 @@ impl HttpDeckApp {
             });
     }
 
-    /// client.global 变量列表，支持刷新与一键清空
+    /// 变量面板：文件内 @变量（可直接修改并写回文件）+ client.global 变量（可编辑并持久化）
     fn globals_list(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.small_button("刷新").clicked() {
@@ -1621,28 +1662,133 @@ impl HttpDeckApp {
         egui::ScrollArea::vertical()
             .id_salt("globals")
             .show(ui, |ui| {
-                if self.globals.is_empty() {
-                    ui.weak("暂无 client.global 变量");
-                }
-                egui::Grid::new("globals_grid")
-                    .striped(true)
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        ui.strong("名称");
-                        ui.strong("值");
-                        ui.end_row();
-                        for item in &self.globals {
-                            ui.label(&item.name);
-                            ui.add(
-                                egui::Label::new(item.value.clone())
-                                    .truncate()
-                                    .sense(egui::Sense::hover()),
-                            )
-                            .on_hover_text(&item.value);
-                            ui.end_row();
-                        }
-                    });
+                self.file_variables_section(ui);
+                ui.separator();
+                self.globals_section(ui);
             });
+    }
+
+    /// 当前文件里定义的 @变量；修改后直接写回编辑器文本并标记未保存
+    fn file_variables_section(&mut self, ui: &mut egui::Ui) {
+        ui.strong("文件变量");
+        if self.open_file.is_none() {
+            ui.weak("未打开文件");
+            return;
+        }
+        let variables = self
+            .parsed
+            .as_ref()
+            .map(|parsed| parsed.variables.clone())
+            .unwrap_or_default();
+        if variables.is_empty() {
+            ui.weak("当前文件没有 @变量");
+            return;
+        }
+        let mut edits: Vec<(String, String)> = Vec::new();
+        egui::Grid::new("file_variables_grid")
+            .striped(true)
+            .num_columns(2)
+            .show(ui, |ui| {
+                for (index, (name, value)) in variables.iter().enumerate() {
+                    ui.label(format!("@{name}"));
+                    let mut text = value.clone();
+                    let changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut text)
+                                .id_salt(("file_variable", index))
+                                .desired_width(120.0),
+                        )
+                        .changed();
+                    if changed && &text != value {
+                        edits.push((name.clone(), text));
+                    }
+                    ui.end_row();
+                }
+            });
+        for (name, value) in edits {
+            self.set_file_variable(&name, &value);
+        }
+    }
+
+    /// 修改文件中 `@name = value` 的值并重新解析，保存时随文件一起写盘
+    fn set_file_variable(&mut self, name: &str, value: &str) {
+        let Some(line_index) = variable_definition_line(&self.editor_text, name) else {
+            return;
+        };
+        let trailing_newline = self.editor_text.ends_with('\n');
+        let mut lines: Vec<String> = self.editor_text.lines().map(str::to_owned).collect();
+        let Some(line) = lines.get_mut(line_index - 1) else {
+            return;
+        };
+        let prefix = line
+            .split_once('=')
+            .map(|(prefix, _)| prefix.trim_end().to_owned())
+            .unwrap_or_else(|| format!("@{name}"));
+        *line = format!("{prefix} = {value}");
+        let mut text = lines.join("\n");
+        if trailing_newline {
+            text.push('\n');
+        }
+        if text != self.editor_text {
+            self.editor_text = text;
+            self.dirty = true;
+            self.reparse();
+            self.status = format!("已更新变量 @{name}（保存后写入文件）");
+        }
+    }
+
+    /// client.global 变量：可就地编辑名称 / 值，改动后立即写盘
+    fn globals_section(&mut self, ui: &mut egui::Ui) {
+        ui.strong("全局变量");
+        if self.globals.is_empty() {
+            ui.weak("暂无 client.global 变量");
+            return;
+        }
+        let mut changed = false;
+        egui::Grid::new("globals_grid")
+            .striped(true)
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.strong("名称");
+                ui.strong("值");
+                ui.end_row();
+                for (index, item) in self.globals.iter_mut().enumerate() {
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut item.name)
+                                .id_salt(("global_name", index))
+                                .desired_width(70.0),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut item.value)
+                                .id_salt(("global_value", index))
+                                .desired_width(110.0),
+                        )
+                        .changed();
+                    ui.end_row();
+                }
+            });
+        if changed {
+            self.save_globals_edits();
+        }
+    }
+
+    /// 把变量面板里的编辑写回工作区 globals.json
+    fn save_globals_edits(&mut self) {
+        let Some(root) = self.active_root() else {
+            return;
+        };
+        let workspace = root.to_string_lossy().to_string();
+        let globals = self.globals.clone();
+        match httpdeck_lib::set_globals_for(&self.state, &workspace, globals) {
+            Ok(()) => {
+                self.error = None;
+                self.status = "已保存全局变量".to_owned();
+            }
+            Err(err) => self.error = Some(err),
+        }
     }
 
     fn response_panel(&mut self, root: &mut egui::Ui) -> egui::Rect {
@@ -2058,12 +2204,21 @@ impl HttpDeckApp {
         self.sync_panels();
         let rects = LayoutRects {
             toolbar: self.toolbar(ui),
-            tree: self.tree_panel(ui),
-            requests: self.requests_panel(ui),
+            tree: if self.show_tree {
+                self.tree_panel(ui)
+            } else {
+                egui::Rect::NOTHING
+            },
+            requests: if self.show_requests {
+                self.requests_panel(ui)
+            } else {
+                egui::Rect::NOTHING
+            },
             response: self.response_panel(ui),
             central: self.editor_panel(ui),
         };
         self.track_response_height(&ctx, rects.response.height());
+        self.track_panel_widths(&ctx, &rects);
         self.render_file_dialog(&ctx);
         self.mcp_window(&ctx);
         self.settings_window(&ctx);
@@ -2211,9 +2366,36 @@ impl HttpDeckApp {
         let pointer_down = ctx.input(|input| input.pointer.any_down());
         if self.ui_state_dirty && !pointer_down {
             self.ui_state_dirty = false;
-            self.ui_state.response_height = Some(self.response_height);
-            save_ui_state_to(&ui_state_path(), &self.ui_state);
+            self.persist_ui_state();
         }
+    }
+
+    /// 记录左右面板宽度；拖拽结束后写盘，重启后保持上次的宽度
+    fn track_panel_widths(&mut self, ctx: &egui::Context, rects: &LayoutRects) {
+        if self.show_tree && (rects.tree.width() - self.tree_width).abs() >= 1.0 {
+            self.tree_width = rects.tree.width();
+            self.ui_state_dirty = true;
+        }
+        if self.show_requests && (rects.requests.width() - self.requests_width).abs() >= 1.0 {
+            self.requests_width = rects.requests.width();
+            self.ui_state_dirty = true;
+        }
+        let pointer_down = ctx.input(|input| input.pointer.any_down());
+        if self.ui_state_dirty && !pointer_down {
+            self.ui_state_dirty = false;
+            self.persist_ui_state();
+        }
+    }
+
+    /// 把当前界面状态整体写盘（面板显隐 / 尺寸 / 响应面板高度）
+    fn persist_ui_state(&mut self) {
+        self.ui_state.response_height = Some(self.response_height);
+        self.ui_state.show_tree = Some(self.show_tree);
+        self.ui_state.tree_width = Some(self.tree_width);
+        self.ui_state.show_requests = Some(self.show_requests);
+        self.ui_state.requests_width = Some(self.requests_width);
+        #[cfg(not(test))]
+        save_ui_state_to(&ui_state_path(), &self.ui_state);
     }
 
     fn open_settings(&mut self) {
@@ -2514,12 +2696,16 @@ impl eframe::App for HttpDeckApp {
     }
 
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        self.ui_state.response_height = Some(self.response_height);
         self.ui_state.open_workspaces = self
             .workspaces
             .iter()
             .map(|ws| ws.root.to_string_lossy().to_string())
             .collect();
+        self.ui_state.response_height = Some(self.response_height);
+        self.ui_state.show_tree = Some(self.show_tree);
+        self.ui_state.tree_width = Some(self.tree_width);
+        self.ui_state.show_requests = Some(self.show_requests);
+        self.ui_state.requests_width = Some(self.requests_width);
         save_ui_state_to(&ui_state_path(), &self.ui_state);
     }
 }
@@ -3937,6 +4123,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 左右侧边栏可隐藏，隐藏后编辑器占满整行
+    #[test]
+    fn side_panels_can_be_hidden() {
+        let mut app = HttpDeckApp::new();
+        app.show_tree = false;
+        app.show_requests = false;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        let mut rects = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            rects = Some(app.draw(ui));
+        });
+        output.textures_delta.clear();
+        let rects = rects.expect("draw 未执行");
+        assert_eq!(rects.tree, egui::Rect::NOTHING, "目录面板应隐藏");
+        assert_eq!(rects.requests, egui::Rect::NOTHING, "请求面板应隐藏");
+        assert!(rects.central.left() <= 1.0, "编辑器应顶到左边: {:?}", rects.central);
+        assert!(
+            rects.central.right() >= 1279.0,
+            "编辑器应顶到右边: {:?}",
+            rects.central
+        );
+    }
+
+    /// 变量面板可直接修改文件里的 @变量，并同步到编辑器文本
+    #[test]
+    fn file_variables_can_be_edited() {
+        let dir = unique_dir("file-vars");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.http");
+        std::fs::write(&file, "@host = http://old\n\nGET {{host}}/ping\n").unwrap();
+
+        let mut app = HttpDeckApp::new();
+        app.load_workspace(dir.clone());
+        app.load_file(file);
+        let vars = app.parsed.as_ref().unwrap().variables.clone();
+        assert_eq!(vars, vec![("host".to_string(), "http://old".to_string())]);
+
+        app.set_file_variable("host", "http://new");
+        assert!(app.editor_text.contains("@host = http://new"), "{}", app.editor_text);
+        assert!(app.dirty, "修改文件变量后应标记未保存");
+        assert_eq!(app.parsed.as_ref().unwrap().variables[0].1, "http://new");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 全局变量编辑后立即写回 globals.json
+    #[test]
+    fn globals_edits_are_saved() {
+        let dir = unique_dir("globals-edit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = HttpDeckApp::new();
+        app.load_workspace(dir.clone());
+        app.globals = vec![KeyValue {
+            name: "token".to_owned(),
+            value: "edited".to_owned(),
+        }];
+        app.save_globals_edits();
+
+        let store = dir.join(".http-client").join("globals.json");
+        let text = std::fs::read_to_string(&store).unwrap();
+        assert!(text.contains("edited"), "{text}");
+        let saved = httpdeck_lib::get_globals_for(&app.state, &dir.to_string_lossy()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].value, "edited");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     /// 历史重发应打开对应文件并选中请求；清空后内存与磁盘均为空
     #[test]
     fn history_rerun_selects_request_and_clear_works() {

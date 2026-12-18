@@ -771,6 +771,22 @@ pub fn clear_globals_for(state: &AppState, workspace: &str) -> Result<(), String
     Ok(())
 }
 
+/// 供 egui / MCP 等非 tauri 上下文调用：覆盖写入 client.global 变量
+pub fn set_globals_for(
+    state: &AppState,
+    workspace: &str,
+    globals: Vec<KeyValue>,
+) -> Result<(), String> {
+    let root = canonical_root(workspace)?;
+    let map: HashMap<String, String> = globals
+        .into_iter()
+        .filter(|item| !item.name.trim().is_empty())
+        .map(|item| (item.name.trim().to_string(), item.value))
+        .collect();
+    store_globals(state, &root, map);
+    Ok(())
+}
+
 /// 列出指定文件目录层级下当前环境生效的变量，用于编辑器补全。
 #[cfg(feature = "desktop")]
 #[tauri::command]
